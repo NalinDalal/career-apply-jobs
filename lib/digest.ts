@@ -18,6 +18,7 @@ import { createJobId } from "./types";
 import {
     loadEnv,
     hasCloudflareKeys,
+    hasOllamaConfig,
     loadSearchConfig,
     loadActiveProfile,
     getProfileSkills,
@@ -37,12 +38,21 @@ import { scanJobs } from "./scan";
 import { deduplicateJobs, filterSeenJobs } from "./dedup";
 import { evaluateJobs } from "./evaluate";
 import { rankJobs, filterForDigest } from "./rank";
+import { loadConstraints, hasConstraints } from "./constraints";
 import { isSeniorRole } from "./seniority";
 import { researchAccelerators } from "./research";
 import type { AcceleratorCompany } from "./types";
 import { buildViewModel } from "./viewModel";
 import { renderEmail, renderText } from "./renderer";
 import { sendEmail } from "./mailer";
+import {
+    createRunRecord,
+    saveScanResult,
+    saveJobArtifacts,
+    saveRunSummary,
+    ensureRunsDir,
+} from "./runHistory";
+import { recordScores, getPreviousScore, recordScore } from "./scoreHistory";
 
 const SEEN_PATH = resolve(ROOT, "data/digest-seen.json");
 
@@ -137,8 +147,13 @@ export async function main(
 
     const env = loadEnv(root);
 
+    ensureRunsDir();
+    const runRecord = createRunRecord();
+
+    const hasAnyAi = hasCloudflareKeys(env) || hasOllamaConfig(env);
+
     console.log(
-        `Digest mode=${opts.mode} query="${opts.query}" max=${opts.max} ai_budget=${hasCloudflareKeys(env) ? opts.evaluate : 0} mock=${opts.mock}`,
+        `Digest mode=${opts.mode} query="${opts.query}" max=${opts.max} ai_budget=${hasAnyAi ? opts.evaluate : 0} mock=${opts.mock} provider=${hasOllamaConfig(env) ? "ollama" : hasCloudflareKeys(env) ? "cloudflare" : "none"}`,
     );
 
     const searchConfig = loadSearchConfig();
@@ -149,6 +164,7 @@ export async function main(
     // Scan
     const scanResult = await scanJobs({ query: opts.query, mock: opts.mock });
     let allJobs = scanResult.jobs;
+    saveScanResult(runRecord, scanResult);
 
     // Cross-portal dedup (same company::title::url from multiple sources)
     const deduped = deduplicateJobs(allJobs);
@@ -185,12 +201,19 @@ export async function main(
     // jobs the scanner happened to return first.
     const aiBudget = Math.min(
         opts.evaluate,
-        hasCloudflareKeys(env) ? fresh.length : 0,
+        hasAnyAi ? fresh.length : 0,
     );
     const prioritized = aiBudget > 0 ? prioritizeForAi(fresh) : fresh;
+    const aiEvaluatedIds = new Set<string>();
 
-    if (hasCloudflareKeys(env) && opts.evaluate > 0) {
-        await evaluateJobs(prioritized, { limit: aiBudget });
+    if (hasAnyAi && opts.evaluate > 0) {
+        await evaluateJobs(prioritized, {
+            limit: aiBudget,
+            onEvaluated: (job, promptText, rawResponse) => {
+                saveJobArtifacts(runRecord, job, promptText, rawResponse);
+                aiEvaluatedIds.add(createJobId(job));
+            },
+        });
         const aiScored = fresh.filter((j) => j.evaluation).length;
         console.log(
             `AI-scored ${aiScored}/${fresh.length} fresh jobs (budget ${aiBudget}, best-fit first)`,
@@ -210,8 +233,32 @@ export async function main(
     }
 
     // Rank and filter
-    const ranked = rankJobs(fresh, { minScore: searchConfig.score_threshold });
+    const constraints = loadConstraints();
+    console.log(
+        hasConstraints(constraints)
+            ? `Constraints: ${Object.entries(constraints)
+                  .filter(([, v]) => v !== undefined)
+                  .map(([k]) => k)
+                  .join(", ")}`
+            : "Constraints: none declared (eligibility checks skipped)",
+    );
+
+    const ranked = rankJobs(fresh, {
+        minScore: searchConfig.score_threshold,
+        constraints,
+    });
     const digestJobs = filterForDigest(ranked, searchConfig.max_per_digest);
+
+    // Record score history for all scored jobs
+    for (const job of fresh) {
+        if (job.evaluation?.overall) {
+            recordScore(
+                job,
+                job.evaluation,
+                aiEvaluatedIds.has(createJobId(job)) ? "ai" : "heuristic",
+            );
+        }
+    }
 
     console.log(
         `Digest: ${digestJobs.length} scored jobs (unscored ${ranked.unscored.length} excluded from email)`,
@@ -219,6 +266,15 @@ export async function main(
 
     // No jobs meet threshold: preserve seen state, return early
     if (digestJobs.length === 0) {
+        saveRunSummary(runRecord, {
+            scanned: allJobs.length,
+            fresh: fresh.length,
+            digestJobs: 0,
+            unscored: ranked.unscored.length,
+            researchCompanies: researchCompanies.length,
+            sent: false,
+            mode: opts.mode,
+        });
         console.log("No jobs met the score threshold. Digest skipped.");
         return {
             scanned: allJobs.length,
@@ -326,6 +382,18 @@ export async function main(
             : "Preview only — configure RESEND_API_KEY or SMTP credentials to email.",
     );
 
+    // Save run summary
+    saveRunSummary(runRecord, {
+        scanned: allJobs.length,
+        fresh: fresh.length,
+        digestJobs: digestJobs.length,
+        unscored: ranked.unscored.length,
+        researchCompanies: researchCompanies.length,
+        sent: result.sent,
+        provider: result.provider,
+        mode: opts.mode,
+    });
+
     return {
         scanned: allJobs.length,
         fresh: fresh.length,
@@ -337,6 +405,8 @@ export async function main(
         mode: opts.mode,
     };
 }
+
+// ─── Heuristic prescreen ──────────────────────────────────────
 
 // ─── Heuristic prescreen ──────────────────────────────────────
 

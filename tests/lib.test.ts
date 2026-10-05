@@ -8,13 +8,37 @@ import { buildViewModel } from "../lib/viewModel";
 import { renderEmail } from "../lib/renderer";
 import { buildScanSources, filterJobs } from "../lib/scan";
 import {
+  assessEligibility,
+  applyConstraints,
+  findDealbreaker,
+  hasConstraints,
+  loadConstraints,
+  parseSalary,
+} from "../lib/constraints";
+import { buildExperienceNote } from "../lib/evaluate";
+import { worstEligibilityState } from "../lib/types";
+import type { Constraints } from "../lib/types";
+import {
   loadPortalsConfig,
   loadActiveProfile,
   getProfileSkills,
   getProfileTargetRoles,
+  hasOllamaConfig,
 } from "../lib/config";
 import { SCORE_STRONG, HEURISTIC_MAX_SCORE, AI_EVAL_BUDGET } from "../lib/constants";
 import type { Job, JobEvaluation } from "../lib/types";
+import {
+  createRunRecord,
+  saveScanResult,
+  saveJobArtifacts,
+  saveRunSummary,
+} from "../lib/runHistory";
+import {
+  recordScore,
+  getPreviousScore,
+  getScoreHistory,
+} from "../lib/scoreHistory";
+import { detectAtsFromUrl, guessDomain } from "../lib/discovery";
 
 // Set before any loadEnv() call so the batch-evaluation test can reach the
 // request path with a stubbed fetch. loadEnv caches, so this must run at module
@@ -682,6 +706,416 @@ describe("parseEvaluationResponse", () => {
   });
 });
 
+// ─── Constraints and eligibility ─────────────────────────────────
+//
+// The load-bearing property: a posting that is SILENT on a constraint must
+// never be treated as violating it. Entry-level India/Remote postings almost
+// never publish a salary band or an authorization requirement, so conflating
+// "not stated" with "failed" empties the digest of the jobs the candidate is
+// actually eligible for.
+
+describe("constraints: silence is not failure", () => {
+  const strict: Constraints = {
+    salary_min: 1_000_000,
+    salary_currency: "INR",
+    markets: { India: { authorized: true }, "United States": { authorized: false } },
+  };
+
+  test("a posting with no salary or auth text is unknown, not failed", () => {
+    const report = assessEligibility(
+      mkJob({
+        company: "Acme",
+        title: "Backend Engineer",
+        url: "u1",
+        description: "You will build APIs in TypeScript and Node.",
+      }),
+      strict,
+    );
+    expect(report.failed).toEqual([]);
+    expect(report.unknown.sort()).toEqual(["salary", "workAuth"]);
+    expect(worstEligibilityState(report)).toBe("unknown");
+  });
+
+  test("a silent posting stays out of the failed set and keeps its score", () => {
+    const job = mkJob({
+      company: "Acme",
+      title: "Backend Engineer",
+      url: "u1",
+      description: "You will build APIs in TypeScript and Node.",
+    });
+    job.evaluation = mkEval(4.5);
+    applyConstraints(job, strict);
+
+    expect(job.evaluation.eligibility?.failed).toEqual([]);
+    expect(job.evaluation.dealbreaker).toBeUndefined();
+    expect(job.evaluation.overall).toBeGreaterThan(4.0);
+  });
+
+  test("unknown costs a small penalty, not a disqualification", () => {
+    const job = mkJob({
+      company: "Acme",
+      title: "Backend Engineer",
+      url: "u1",
+      description: "Build APIs.",
+    });
+    job.evaluation = mkEval(4.5);
+    applyConstraints(job, strict);
+    // Two unknown dimensions, but the total penalty is capped at 0.4.
+    expect(job.evaluation.overall).toBeCloseTo(4.1, 5);
+  });
+
+  test("declaring more constraints does not tighten every score", () => {
+    // Without a cap, adding a third check would move every job's score again.
+    // A candidate adding a constraint must get a new check, not a globally
+    // harsher pipeline.
+    const threeChecks: Constraints = {
+      salary_min: 1_000_000,
+      salary_currency: "INR",
+      markets: { India: { authorized: true }, "United States": { authorized: false } },
+      max_experience_years: 5,
+    };
+    const job = mkJob({
+      company: "Acme",
+      title: "Backend Engineer",
+      url: "u1",
+      description: "Build APIs.",
+    });
+    job.evaluation = mkEval(3.9);
+    applyConstraints(job, threeChecks);
+
+    // Heuristic/AI scores near the review threshold must survive being silent
+    // on every dimension.
+    expect(job.evaluation.overall).toBeGreaterThanOrEqual(3.5);
+    expect(job.evaluation.verdict).toBe("review");
+  });
+
+  test("an undisclosed field is not reported as a red flag", () => {
+    const job = mkJob({
+      company: "Acme",
+      title: "Backend Engineer",
+      url: "u1",
+      description: "Build APIs.",
+    });
+    job.evaluation = mkEval(4.5);
+    applyConstraints(job, strict);
+
+    // redFlags are for problems with the posting. Silence is not a problem,
+    // and the eligibility line already communicates it.
+    expect(job.evaluation.redFlags).toEqual([]);
+    expect(job.evaluation.eligibility?.unknown.length).toBeGreaterThan(0);
+  });
+
+  test("a posting stating no experience requirement is not penalized", () => {
+    const job = mkJob({
+      company: "Acme",
+      title: "Junior Backend Engineer",
+      url: "u1",
+      description: "No experience required.",
+    });
+    job.evaluation = mkEval(4.5);
+    applyConstraints(job, { max_experience_years: 5, salary_min: 1_000_000 });
+
+    // Salary unknown costs the capped 0.2. Experience adds nothing.
+    expect(job.evaluation.overall).toBeCloseTo(4.3, 5);
+    expect(job.evaluation.eligibility?.failed).toEqual([]);
+  });
+
+  test("an explicit unknown_penalty overrides the cap", () => {
+    const job = mkJob({
+      company: "Acme",
+      title: "Backend Engineer",
+      url: "u1",
+      description: "Build APIs.",
+    });
+    job.evaluation = mkEval(4.5);
+    applyConstraints(job, { ...strict, unknown_penalty: 1.0 });
+    expect(job.evaluation.overall).toBeCloseTo(3.5, 5);
+  });
+});
+
+describe("constraints: explicit violations fail", () => {
+  test("a stated salary below the floor fails on salary", () => {
+    const report = assessEligibility(
+      mkJob({
+        company: "Acme",
+        title: "Backend Engineer",
+        url: "u1",
+        description: "Compensation: ₹6L per annum.",
+      }),
+      { salary_min: 1_000_000, salary_currency: "INR" },
+    );
+    expect(report.failed).toEqual(["salary"]);
+    expect(worstEligibilityState(report)).toBe("fail");
+  });
+
+  test("a stated salary above the floor passes", () => {
+    const report = assessEligibility(
+      mkJob({
+        company: "Acme",
+        title: "Backend Engineer",
+        url: "u1",
+        description: "Compensation: ₹18L per annum.",
+      }),
+      { salary_min: 1_000_000, salary_currency: "INR" },
+    );
+    expect(report.failed).toEqual([]);
+    expect(worstEligibilityState(report)).toBe("pass");
+  });
+
+  test("an unauthorized market fails even when auth is never mentioned", () => {
+    const report = assessEligibility(
+      mkJob({
+        company: "USCorp",
+        title: "Backend Engineer",
+        url: "u1",
+        location: "Austin, United States",
+        description: "Great team, great pay.",
+      }),
+      { markets: { India: { authorized: true }, "United States": { authorized: false } } },
+    );
+    expect(report.failed).toEqual(["workAuth"]);
+  });
+
+  test("an explicit work-authorization requirement fails", () => {
+    const report = assessEligibility(
+      mkJob({
+        company: "Acme",
+        title: "Backend Engineer",
+        url: "u1",
+        description: "You must be authorized to work in the US.",
+      }),
+      { markets: { India: { authorized: true } } },
+    );
+    expect(report.failed).toEqual(["workAuth"]);
+  });
+
+  test("an explicit no-visa-required statement passes", () => {
+    const report = assessEligibility(
+      mkJob({
+        company: "Acme",
+        title: "Backend Engineer",
+        url: "u1",
+        description: "No visa sponsorship is available for this role.",
+      }),
+      { markets: { India: { authorized: true } } },
+    );
+    expect(report.failed).toEqual([]);
+    expect(worstEligibilityState(report)).toBe("pass");
+  });
+});
+
+describe("constraints: dealbreakers", () => {
+  const withDealbreakers: Constraints = { dealbreakers: ["unpaid", "5+ years"] };
+
+  test("a matched dealbreaker caps the score and names itself", () => {
+    const job = mkJob({
+      company: "Acme",
+      title: "Backend Engineer",
+      url: "u1",
+      description: "This is an unpaid role.",
+    });
+    job.evaluation = mkEval(4.9);
+    applyConstraints(job, withDealbreakers);
+
+    expect(job.evaluation.dealbreaker).toBe("unpaid");
+    expect(job.evaluation.overall).toBeLessThanOrEqual(1.0);
+    expect(job.evaluation.verdict).toBe("skip");
+    expect(job.evaluation.redFlags.join(" ")).toContain("unpaid");
+  });
+
+  test("a matched dealbreaker never reaches the digest", () => {
+    const jobs = [mkJob({ company: "A", title: "BE", url: "u1", description: "unpaid" })];
+    jobs[0]!.evaluation = mkEval(5);
+    const ranked = rankJobs(jobs, { constraints: withDealbreakers });
+    expect(filterForDigest(ranked)).toHaveLength(0);
+  });
+
+  test("treats the dealbreaker literally, not as a regex", () => {
+    // "5+ years" contains "+", which as a regex would match "15 years".
+    const job = mkJob({
+      company: "Acme",
+      title: "Backend Engineer",
+      url: "u1",
+      description: "About 15 years of experience preferred.",
+    });
+    job.evaluation = mkEval(4.5);
+    applyConstraints(job, withDealbreakers);
+    expect(job.evaluation.dealbreaker).toBeUndefined();
+  });
+
+  test("no dealbreakers declared means no exclusions", () => {
+    const job = mkJob({
+      company: "Acme",
+      title: "Backend Engineer",
+      url: "u1",
+      description: "This is an unpaid role.",
+    });
+    job.evaluation = mkEval(4.5);
+    applyConstraints(job, {});
+    expect(job.evaluation.dealbreaker).toBeUndefined();
+    expect(job.evaluation.overall).toBe(4.5);
+  });
+});
+
+describe("constraints: idempotency and score preservation", () => {
+  const strict: Constraints = { salary_min: 1_000_000, salary_currency: "INR" };
+
+  test("preserves the model score on rawOverall and never compounds", () => {
+    const job = mkJob({
+      company: "Acme",
+      title: "Backend Engineer",
+      url: "u1",
+      description: "Build APIs.",
+    });
+    job.evaluation = mkEval(4.5);
+
+    applyConstraints(job, strict);
+    const afterFirst = job.evaluation.overall;
+    applyConstraints(job, strict);
+    applyConstraints(job, strict);
+
+    expect(job.evaluation.rawOverall).toBe(4.5);
+    expect(job.evaluation.overall).toBe(afterFirst);
+  });
+
+  test("re-ranking does not double-penalize", () => {
+    const jobs = [mkJob({ company: "A", title: "Backend Engineer", url: "u1", description: "Build APIs." })];
+    jobs[0]!.evaluation = mkEval(4.5);
+
+    rankJobs(jobs, { constraints: strict });
+    const once = jobs[0]!.evaluation!.overall;
+    rankJobs(jobs, { constraints: strict });
+
+    expect(jobs[0]!.evaluation!.overall).toBe(once);
+  });
+
+  test("a failing constraint is re-derivable from rawOverall for free", () => {
+    const job = mkJob({
+      company: "Acme",
+      title: "Backend Engineer",
+      url: "u1",
+      description: "Compensation: ₹6L per annum.",
+    });
+    job.evaluation = mkEval(4.8);
+
+    // No floor declared: job scores normally.
+    applyConstraints(job, {});
+    expect(job.evaluation.rawOverall).toBe(4.8);
+    expect(job.evaluation.overall).toBe(4.8);
+
+    // Raise the floor. Re-applying costs no inference.
+    applyConstraints(job, { salary_min: 1_000_000, salary_currency: "INR" });
+    expect(job.evaluation.overall).toBeLessThanOrEqual(1.0);
+    expect(job.evaluation.rawOverall).toBe(4.8);
+  });
+});
+
+describe("constraints: senior roles stay excluded", () => {
+  test("senior exclusion and eligibility agree", () => {
+    const jobs = [
+      mkJob({ company: "A", title: "Senior Backend Engineer", url: "u1" }),
+    ];
+    jobs[0]!.evaluation = mkEval(4.9);
+    const ranked = rankJobs(jobs, {
+      constraints: { max_experience_years: 5 },
+    });
+    expect(filterForDigest(ranked)).toHaveLength(0);
+  });
+});
+
+describe("parseSalary", () => {
+  test("reads Indian lakh notation as an annual figure", () => {
+    expect(parseSalary("Compensation: ₹12L per annum")).toBe(1_200_000);
+    expect(parseSalary("CTC of 15 LPA")).toBe(1_500_000);
+    expect(parseSalary("₹8,00,000 yearly")).toBe(800_000);
+  });
+
+  test("annualizes a monthly figure rather than comparing it raw", () => {
+    // 80,000/month is 960,000/year — below a 1,000,000 floor, and must not
+    // be read as 80,000 (which would also be below, but for the wrong reason)
+    // nor as passing.
+    expect(parseSalary("₹80,000 per month")).toBe(960_000);
+  });
+
+  test("returns null when the posting states no figure", () => {
+    expect(parseSalary("Great team, competitive salary.")).toBeNull();
+    expect(parseSalary("")).toBeNull();
+  });
+
+  test("ignores an unrelated number that is not a salary", () => {
+    expect(parseSalary("We have 500 engineers across 3 offices.")).toBeNull();
+  });
+});
+
+describe("buildExperienceNote", () => {
+  test("derives the seniority sentence from the profile, not a literal", () => {
+    // Guards the regression where the prompt hardcoded
+    // "Junior/Entry-level (0-2 years)" and ignored profile.yml entirely.
+    const note = buildExperienceNote({
+      source: "fallback",
+      slug: null,
+      data: {
+        candidate: { name: "X" },
+        target_roles: [],
+        target_locations: [],
+        skills: {},
+        outreach: {},
+        experience: { level: "Graduate", years: "0-1" },
+      },
+    });
+    expect(note).toContain("Graduate");
+    expect(note).toContain("0-1");
+  });
+
+  test("omits the sentence when the profile states no experience", () => {
+    const note = buildExperienceNote({
+      source: "fallback",
+      slug: null,
+      data: {
+        candidate: { name: "X" },
+        target_roles: [],
+        target_locations: [],
+        skills: {},
+        outreach: {},
+      },
+    });
+    expect(note).toBe("");
+  });
+});
+
+describe("hasConstraints", () => {
+  test("an empty or missing block means no checks run", () => {
+    expect(hasConstraints()).toBe(false);
+    expect(hasConstraints({})).toBe(false);
+    expect(hasConstraints({ dealbreakers: [] })).toBe(false);
+  });
+
+  test("any declared constraint turns checks on", () => {
+    expect(hasConstraints({ salary_min: 1 })).toBe(true);
+    expect(hasConstraints({ dealbreakers: ["unpaid"] })).toBe(true);
+    expect(hasConstraints({ markets: { India: { authorized: true } } })).toBe(true);
+  });
+});
+
+describe("viewModel eligibility", () => {
+  test("carries eligibility through to the render model", () => {
+    const jobs = [
+      mkJob({
+        company: "Acme",
+        title: "Backend Engineer",
+        url: "u1",
+        description: "Compensation: ₹6L per annum.",
+      }),
+    ];
+    jobs[0]!.evaluation = mkEval(4.8);
+    applyConstraints(jobs[0]!, { salary_min: 1_000_000, salary_currency: "INR" });
+
+    const vm = buildViewModel(jobs, { dateStr: "today" });
+    expect(vm.heroJob?.eligibility?.state).toBe("fail");
+    expect(renderEmail(vm)).toContain("Not eligible");
+  });
+});
+
 
 describe("portals loader", () => {
   test("unwraps greenhouse boards", () => {
@@ -691,5 +1125,121 @@ describe("portals loader", () => {
     if (cfg.greenhouse.length > 0) {
       expect(cfg.greenhouse[0]!.slug).toBeDefined();
     }
+  });
+});
+
+// ─── Run history ───────────────────────────────────────────────
+
+describe("runHistory", () => {
+  test("creates a run directory", () => {
+    const record = createRunRecord();
+    expect(record.runDir).toBeTruthy();
+    expect(record.timestamp).toBeTruthy();
+  });
+
+  test("saves scan result", () => {
+    const record = createRunRecord();
+    saveScanResult(record, {
+      jobs: [],
+      sources: ["remoteok"],
+      errors: [],
+    });
+  });
+
+  test("saves job artifacts", () => {
+    const record = createRunRecord();
+    saveJobArtifacts(
+      record,
+      mkJob({ company: "Acme", title: "BE", url: "u1" }),
+      "prompt text",
+      "raw response",
+    );
+  });
+
+  test("saves run summary", () => {
+    const record = createRunRecord();
+    saveRunSummary(record, {
+      scanned: 10,
+      fresh: 5,
+      digestJobs: 2,
+      unscored: 3,
+      researchCompanies: 0,
+      sent: true,
+      provider: "resend",
+      mode: "daily",
+    });
+  });
+});
+
+describe("scoreHistory", () => {
+  test("records and retrieves a score", () => {
+    const job = mkJob({ company: "Acme", title: "BE", url: "u1" });
+    job.evaluation = mkEval(4.5);
+    recordScore(job, job.evaluation, "heuristic");
+
+    const history = getScoreHistory(job);
+    expect(history.length).toBeGreaterThanOrEqual(1);
+    expect(history[0]!.overall).toBe(4.5);
+    expect(history[0]!.source).toBe("heuristic");
+  });
+
+  test("returns previous score", () => {
+    const job = mkJob({ company: "B", title: "FE", url: "u2" });
+    job.evaluation = mkEval(3.8);
+    recordScore(job, job.evaluation, "heuristic");
+
+    const prev = getPreviousScore(job);
+    expect(prev).toBeDefined();
+    expect(prev!.overall).toBe(3.8);
+  });
+
+  test("preserves last 20 snapshots max", () => {
+    const job = mkJob({ company: "C", title: "Dev", url: "u3" });
+    for (let i = 0; i < 25; i++) {
+      job.evaluation = mkEval(3 + i * 0.1);
+      recordScore(job, job.evaluation, "heuristic");
+    }
+    const history = getScoreHistory(job);
+    expect(history.length).toBeLessThanOrEqual(20);
+  });
+});
+
+describe("discovery", () => {
+  test("detects greenhouse from URL", () => {
+    expect(detectAtsFromUrl("https://boards.greenhouse.io/acme/jobs/123")).toBe("greenhouse");
+  });
+
+  test("detects lever from URL", () => {
+    expect(detectAtsFromUrl("https://jobs.lever.co/acme/123")).toBe("lever");
+  });
+
+  test("returns null for unknown ATS", () => {
+    expect(detectAtsFromUrl("https://acme.com/careers")).toBeNull();
+  });
+
+  test("guesses domain from company name", () => {
+    expect(guessDomain("Google")).toBe("google.com");
+    expect(guessDomain("Stripe")).toBe("stripe.com");
+  });
+});
+
+describe("ollama config", () => {
+  test("returns true when ollama is configured", () => {
+    expect(
+      hasOllamaConfig({
+        ollamaUrl: "http://localhost:11434",
+        ollamaModel: "llama3",
+      }),
+    ).toBe(true);
+  });
+
+  test("returns false when ollama is not configured", () => {
+    expect(hasOllamaConfig({})).toBe(false);
+    expect(
+      hasOllamaConfig({ ollamaUrl: "http://localhost:11434" }),
+    ).toBe(false);
+    expect(
+      hasOllamaConfig({ ollamaModel: "llama3" }),
+    ).toBe(false);
   });
 });

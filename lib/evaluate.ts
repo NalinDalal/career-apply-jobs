@@ -5,6 +5,7 @@
  */
 
 import type {
+    Constraints,
     Job,
     JobEvaluation,
     AIEvaluationPrompt,
@@ -17,6 +18,7 @@ import {
     getProfileExperience,
     getProfileTargetRoles,
     getProfileTargetLocations,
+    type LoadedProfile,
 } from "./config";
 import {
     SCORE_STRONG,
@@ -24,9 +26,10 @@ import {
     CV_TRUNCATE,
     AI_EVAL_CONCURRENCY,
 } from "./constants";
-import { loadEnv, hasCloudflareKeys } from "./config";
+import { loadEnv, hasCloudflareKeys, hasOllamaConfig } from "./config";
 import {
     callCloudflareAI,
+    callOllama,
     buildEvaluationPrompt,
     parseEvaluationResponse,
     scoreToVerdict,
@@ -34,25 +37,80 @@ import {
 
 // ─── Profile loading ──────────────────────────────────────────
 
+/**
+ * Seniority guidance sent to the model.
+ *
+ * Derived from the profile's declared level and years so the prompt cannot
+ * drift from `config/profile.yml`. When the profile states no level, the
+ * sentence is omitted rather than asserting a seniority the candidate never
+ * claimed.
+ */
+export function buildExperienceNote(profile: LoadedProfile): string {
+    const exp = profile.data.experience || {};
+    const level = exp.level?.trim();
+    const years =
+        typeof exp.years === "number"
+            ? String(exp.years)
+            : typeof exp.years === "string"
+              ? exp.years.trim()
+              : "";
+    if (!level && !years) return "";
+
+    const stated = [level, years ? `${years} years` : ""].filter(Boolean).join(", ");
+    return `IMPORTANT: This candidate is ${stated}. Score entryLevelFit low for postings that require more experience than they have — do not skip the field.`;
+}
+
+function buildConstraintNote(constraints: Constraints): string | undefined {
+    const parts: string[] = [];
+    if (constraints.salary_min) {
+        parts.push(
+            `Salary floor: ${constraints.salary_currency || ""}${constraints.salary_min} per year.`,
+        );
+    }
+    if (constraints.dealbreakers?.length) {
+        parts.push(
+            `Hard dealbreakers (score these 0-1 and list in redFlags): ${constraints.dealbreakers.join(", ")}.`,
+        );
+    }
+    if (constraints.max_experience_years) {
+        parts.push(
+            `Postings requiring more than ${constraints.max_experience_years} years are out of scope.`,
+        );
+    }
+    return parts.length ? `HARD CONSTRAINTS:\n${parts.join("\n")}` : undefined;
+}
+
 function loadProfileForEvaluation() {
     const profile = loadActiveProfile();
+    const constraints = profile.data.constraints || {};
     return {
         skills: getProfileSkills(profile),
         targetRoles: getProfileTargetRoles(profile).join(", "),
         targetLocations: getProfileTargetLocations(profile).join(", "),
         experience: getProfileExperience(profile),
+        experienceNote: buildExperienceNote(profile),
+        constraintNote: buildConstraintNote(constraints),
         salary:
             ((profile.data.preferences as Record<string, unknown>)
-                ?.salary_range as string) || "Negotiable",
+                ?.salary_range as string) ||
+            (constraints.salary_min
+                ? `${constraints.salary_currency || ""}${constraints.salary_min}+`
+                : "Negotiable"),
     };
 }
 
 // ─── Single job evaluation ────────────────────────────────────
 
-export async function evaluateJob(job: Job): Promise<JobEvaluation | null> {
+export async function evaluateJob(
+    job: Job,
+    onEvaluated?: EvaluateOptions["onEvaluated"],
+): Promise<JobEvaluation | null> {
     const env = loadEnv();
-    if (!hasCloudflareKeys(env)) {
-        console.warn("No Cloudflare AI keys found, skipping evaluation");
+    const hasCloudflare = hasCloudflareKeys(env);
+    const hasOllama = hasOllamaConfig(env);
+
+    if (!hasCloudflare && !hasOllama) {
+        console.warn("No AI providers configured, skipping evaluation");
         return null;
     }
 
@@ -63,6 +121,8 @@ export async function evaluateJob(job: Job): Promise<JobEvaluation | null> {
         targetRoles: profile.targetRoles,
         targetLocations: profile.targetLocations,
         experience: profile.experience,
+        experienceNote: profile.experienceNote,
+        constraintNote: profile.constraintNote,
         salary: profile.salary,
         job: {
             title: job.title,
@@ -75,9 +135,15 @@ export async function evaluateJob(job: Job): Promise<JobEvaluation | null> {
         },
     };
 
+    const promptText = buildEvaluationPrompt(prompt);
+
     try {
-        console.log(`Evaluating: ${job.title} at ${job.company}...`);
-        const raw = await callCloudflareAI(buildEvaluationPrompt(prompt), env);
+        console.log(
+            `Evaluating: ${job.title} at ${job.company}...`,
+        );
+        const raw = await (hasOllama
+            ? callOllama(promptText, env)
+            : callCloudflareAI(promptText, env));
 
         const parsed = parseEvaluationResponse(raw);
         if (!parsed) {
@@ -108,7 +174,7 @@ export async function evaluateJob(job: Job): Promise<JobEvaluation | null> {
 
         const verdict = scoreToVerdict(parsed.overall);
 
-        return {
+        const evaluation: JobEvaluation = {
             overall: parsed.overall,
             roleFit: parsed.roleFit,
             locationFit: parsed.locationFit,
@@ -117,11 +183,16 @@ export async function evaluateJob(job: Job): Promise<JobEvaluation | null> {
             cultureFit: parsed.cultureFit,
             verdict,
             recommendation: parsed.recommendation,
-            // Model reasoning drives the email's "why this matches" section.
             whyMatch: parsed.whyMatch || [],
             matchedSkills: parsed.matchedSkills || [],
             redFlags: parsed.redFlags,
         };
+
+        if (onEvaluated) {
+            onEvaluated(job, promptText, raw);
+        }
+
+        return evaluation;
     } catch (e) {
         console.error(
             `Evaluation failed for ${job.title} at ${job.company}: ${e}`,
@@ -137,6 +208,11 @@ export interface EvaluateOptions {
     limit?: number;
     /** Maximum number of requests in flight at once. */
     concurrency?: number;
+    /**
+     * Optional callback invoked after each successful AI evaluation so the
+     * caller can persist prompt/response artifacts for auditability.
+     */
+    onEvaluated?: (job: Job, promptText: string, rawResponse: string) => void;
 }
 
 /**
@@ -155,10 +231,16 @@ export async function evaluateJobs(
     const { limit = 5, concurrency = AI_EVAL_CONCURRENCY } = options;
 
     const env = loadEnv();
-    if (!hasCloudflareKeys(env)) {
-        console.warn("No Cloudflare AI keys found, skipping all evaluations");
+    const hasCloudflare = hasCloudflareKeys(env);
+    const hasOllama = hasOllamaConfig(env);
+
+    if (!hasCloudflare && !hasOllama) {
+        console.warn("No AI providers configured, skipping all evaluations");
         return jobs;
     }
+
+    const provider = hasOllama ? "ollama" : "cloudflare";
+    console.log(`AI provider: ${provider}`);
 
     const targets = jobs.slice(0, Math.max(0, limit));
     if (targets.length === 0) {
@@ -180,7 +262,7 @@ export async function evaluateJobs(
             const i = cursor++;
             if (i >= targets.length) return;
             try {
-                results[i] = await evaluateJob(targets[i]!);
+                results[i] = await evaluateJob(targets[i]!, options.onEvaluated);
             } catch (e) {
                 // evaluateJob already handles its own failures; belt and braces
                 // so one bad job cannot reject the whole batch.

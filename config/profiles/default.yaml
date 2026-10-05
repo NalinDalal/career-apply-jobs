@@ -60,6 +60,34 @@ experience:
   open_source: true
   competitive_programming: true
 
+constraints:
+  # Hard gates. Enforced by lib/constraints.ts AFTER the AI scores fit.
+  #
+  # Every check is three-state: pass / unknown / fail. "unknown" means the
+  # posting says nothing — which is the normal case for entry-level roles,
+  # since most sources publish no band and no authorization requirement.
+  # Silence is NOT a failure; it costs 0.2 points per dimension.
+  salary_min: 1000000
+  salary_currency: INR
+  dealbreakers:
+    - unpaid
+    - internship
+    - "5+ years"
+    - "6+ years"
+    - "7+ years"
+    - relocation required
+    - must relocate
+  max_experience_years: 5
+  markets:
+    India:
+      authorized: true
+    Remote:
+      authorized: true
+    Europe:
+      authorized: false
+    "United States":
+      authorized: false
+
 preferences:
   remote: true
   salary_range: "Negotiable"

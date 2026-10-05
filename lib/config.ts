@@ -187,13 +187,19 @@ export function loadEnv(root?: string): Env {
             : undefined,
         smtpUser: process.env.SMTP_USER,
         smtpPass: process.env.SMTP_PASS,
+        ollamaUrl: process.env.OLLAMA_URL,
+        ollamaModel: process.env.OLLAMA_MODEL,
     };
 
     return cachedEnv;
 }
 
-export function hasCloudflareKeys(env: Env): boolean {
+export function hasCloudflareKeys(env: Partial<Env>): boolean {
     return Boolean(env.cloudflareApiKey && env.cloudflareAccountId);
+}
+
+export function hasOllamaConfig(env: Partial<Env>): boolean {
+    return Boolean(env.ollamaUrl && env.ollamaModel);
 }
 
 export function hasEmailConfig(env: Env): boolean {

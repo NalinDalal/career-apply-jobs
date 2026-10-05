@@ -66,6 +66,12 @@ export interface JobEvaluation {
      * independently of the configured score threshold.
      */
     seniorMismatch?: boolean;
+    /**
+     * Set when a declared dealbreaker matched. Distinct from `seniorMismatch`:
+     * seniority is inferred from the profile's target level, whereas
+     * dealbreakers are an explicit list the candidate writes.
+     */
+    dealbreaker?: string;
     roleFit: number;
     locationFit: number;
     growth: number;
@@ -76,6 +82,69 @@ export interface JobEvaluation {
     whyMatch: string[];
     matchedSkills: string[];
     redFlags: string[];
+    /**
+     * Can the candidate actually take this role, independent of how well the
+     * role fits. Absent when no constraints are declared, so existing profiles
+     * and heuristic-scored jobs are unaffected.
+     */
+    eligibility?: EligibilityReport;
+}
+
+export type EligibilityState = "pass" | "unknown" | "fail";
+
+export type EligibilityDimension =
+    | "salary"
+    | "workAuth"
+    | "experience"
+    | "location";
+
+export interface EligibilityCheck {
+    dimension: EligibilityDimension;
+    state: EligibilityState;
+    /** Human-readable justification, e.g. "posting states no band". */
+    detail: string;
+}
+
+export interface EligibilityReport {
+    checks: EligibilityCheck[];
+    /**
+     * The single failing dimension, when there is exactly one. A job can fail
+     * on several dimensions at once, so this is for display only — never gate
+     * on it.
+     */
+    failed: EligibilityDimension[];
+    /**
+     * Dimensions the posting does not address. The common case: most sources
+     * publish no salary and no authorization requirement, so `unknown` must
+     * not be treated as `fail`.
+     */
+    unknown: EligibilityDimension[];
+}
+
+export function worstEligibilityState(report: EligibilityReport): EligibilityState {
+    if (report.failed.length > 0) return "fail";
+    if (report.unknown.length > 0) return "unknown";
+    return "pass";
+}
+
+/** Config block declaring hard constraints and preferences. */
+export interface Constraints {
+    /** Annual floor, in `currency`. Omitted means salary is not constrained. */
+    salary_min?: number;
+    salary_currency?: string;
+    /**
+     * Substrings that disqualify a posting. Matched against the title,
+     * snippet and description.
+     */
+    dealbreakers?: string[];
+    /** Skills whose absence from the posting should not be a pass. */
+    must_have?: string[];
+    /** Markets the candidate has work authorization for. */
+    markets?: Record<string, { authorized?: boolean; remote?: boolean }>;
+    /** Max years of experience the posting may require. */
+    max_experience_years?: number;
+    /** Points deducted per `unknown` dimension. */
+    unknown_penalty?: number;
 }
 
 export function scoreToVerdict(score: number): Verdict {
@@ -129,7 +198,12 @@ export interface ProfileSkills {
 
 export interface ProfileExperience {
     level?: string;
-    years?: number;
+    /**
+     * Number of years, or a range as written in the profile ("0-2", "1+").
+     * Both appear in real profiles, so this is a union rather than a number —
+     * typing it as `number` forced the prompt to ignore a range silently.
+     */
+    years?: number | string;
 }
 
 export interface Profile {
@@ -140,6 +214,15 @@ export interface Profile {
     experience?: ProfileExperience;
     outreach: OutreachConfig;
     preferences?: Record<string, unknown>;
+    /**
+     * Hard constraints — dealbreakers, salary floor, work authorization.
+     *
+     * Kept out of `preferences` on purpose. `preferences` is an untyped
+     * bag that nothing reads; a constraint that lives there is indistinguishable
+     * from a preference, which is how "must never apply" quietly becomes
+     * "nice to have".
+     */
+    constraints?: Constraints;
     autonomy_level?: string;
 }
 
@@ -261,6 +344,11 @@ export interface DigestMatch {
     isRemote: boolean;
     compensation: string | undefined;
     score: MatchScore;
+    /**
+     * Whether the candidate can take the role, separate from how well it fits.
+     * Null when the profile declares no constraints.
+     */
+    eligibility: MatchEligibility | null;
     verdict: string;
     label: string;
     whyMatch: string[];
@@ -278,6 +366,12 @@ export interface MatchScore {
     growth: number;
     compensation: number;
     culture: number;
+}
+
+export interface MatchEligibility {
+    state: "pass" | "unknown" | "fail";
+    /** One line per dimension, e.g. "salary · not disclosed". */
+    lines: string[];
 }
 
 export interface DigestAction {
@@ -404,6 +498,31 @@ export interface ScanResult {
     jobs: Job[];
     sources: string[];
     errors: string[];
+    /** Typed per-source outcomes; present when scanned via `scanJobs`. */
+    sourceResults?: ScanSourceResult[];
+}
+
+/**
+ * Per-source outcome. Distinguishes "zero jobs" from "scanner failed":
+ * a rejected source must surface as a digest warning, never as silence.
+ */
+export type ScanSourceResult =
+    | { ok: true; source: string; jobs: Job[] }
+    | { ok: false; source: string; error: string };
+
+/** Structured per-run pipeline counts for debugging an empty digest. */
+export interface RunDiagnostics {
+    runId: string;
+    scanned: number;
+    duplicates: number;
+    alreadySeen: number;
+    eligible: number;
+    aiEvaluated: number;
+    strong: number;
+    review: number;
+    emailSent: boolean;
+    jobsMarkedSeen: number;
+    perSource: Array<{ source: string; jobs: number; error?: string }>;
 }
 
 /**
@@ -430,6 +549,18 @@ export interface RankResult {
     worthReviewing: Job[];
     belowThreshold: Job[];
     unscored: Job[];
+}
+
+/**
+ * A job paired with its finalized evaluation.
+ *
+ * Produced by `rank.ts` only. `viewModel.ts` consumes `RankedJob[]`;
+ * it must not re-derive scores from bare `Job` objects.
+ */
+export interface RankedJob {
+    job: Job;
+    evaluation: JobEvaluation;
+    rank: number;
 }
 
 // ─── Dedup types ─────────────────────────────────────────────────
@@ -498,6 +629,8 @@ export interface Env {
     smtpPort?: number;
     smtpUser?: string;
     smtpPass?: string;
+    ollamaUrl?: string;
+    ollamaModel?: string;
 }
 
 // ─── Raw accelerator config ──────────────────────────────────────
@@ -580,6 +713,19 @@ export interface AIEvaluationPrompt {
         location: string;
         description: string;
     };
+    /**
+     * Seniority guidance, derived from the profile rather than hardcoded.
+     *
+     * Previously the literal string "Junior/Entry-level (0-2 years)" sat in
+     * this prompt, so editing `experience.level` in profile.yml silently left
+     * the model being told the old level.
+     */
+    experienceNote: string;
+    /**
+     * Declared dealbreakers, so the model can explain a skip instead of
+     * scoring a posting the deterministic layer will discard anyway.
+     */
+    constraintNote?: string;
 }
 
 export interface AIEvaluationResult {

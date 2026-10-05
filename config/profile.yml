@@ -62,6 +62,51 @@ experience:
   years: 0-2
   open_source: true
   competitive_programming: true
+# ─── Hard Constraints ────────────────────────────────────────────
+# These gate whether you can take a job at all, independent of how well it
+# fits. Enforced by lib/constraints.ts after the AI score.
+#
+# Every check is three-state: pass / unknown / fail.
+#   fail    — the posting actively contradicts a constraint
+#   unknown — the posting says nothing. NOT a fail.
+#
+# Salary and work authorization are undisclosed in most entry-level postings,
+# so `unknown` is the common case and costs only 0.2 points per dimension.
+# Treating silence as a failure would empty the digest of exactly the roles
+# you are eligible for.
+constraints:
+  # Annual floor. Omit or set to null to make salary unconstrained.
+  salary_min: 1000000
+  salary_currency: INR
+
+  # Postings matching any of these are skipped outright.
+  # Matched as literal substrings against title + snippet + description.
+  dealbreakers:
+    - unpaid
+    - internship
+    - "5+ years"
+    - "6+ years"
+    - "7+ years"
+    - relocation required
+    - must relocate
+
+  # Posting requiring more experience than this is out of scope.
+  # Reuses the shared seniority rule from lib/seniority.ts.
+  max_experience_years: 5
+
+  # Markets you are authorized to work in. `authorized: false` makes a posting
+  # in that market ineligible; only an explicit authorization statement in the
+  # posting can mark a market you *are* authorized for as passing.
+  markets:
+    India:
+      authorized: true
+    Remote:
+      authorized: true
+    Europe:
+      authorized: false
+    "United States":
+      authorized: false
+
 preferences:
   remote: true
   salary_range: Negotiable

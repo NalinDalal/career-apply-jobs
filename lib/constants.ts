@@ -23,6 +23,29 @@ export const SCORE_WEAK = 3.0;
  */
 export const SCORE_SENIOR_EXCLUDED = 1.0;
 
+/**
+ * Points deducted from the score per `unknown` eligibility dimension.
+ *
+ * Small on purpose. A posting that is silent on salary and authorization is
+ * the common case for entry-level India/Remote roles, so this must not be able
+ * to push a genuinely good match below the digest threshold on its own.
+ */
+export const UNKNOWN_ELIGIBILITY_PENALTY = 0.2;
+
+/**
+ * Ceiling on the total `unknown` penalty, regardless of how many dimensions are
+ * unresolved.
+ *
+ * Without a cap the deduction scales with the number of declared constraints:
+ * adding a fourth check would tighten the whole pipeline for every job, which
+ * is a surprising and undebuggable coupling — the profile change would silently
+ * move scores rather than add a check. Most entry-level postings are silent on
+ * all of salary, experience and authorization simultaneously, so three
+ * unknowns is the normal case and 0.6 was enough to push a genuine 3.9 match
+ * below the review threshold.
+ */
+export const MAX_UNKNOWN_ELIGIBILITY_PENALTY = 0.4;
+
 // ─── Timeouts ─────────────────────────────────────────────────
 
 export const FETCH_TIMEOUT_MS = 15000;

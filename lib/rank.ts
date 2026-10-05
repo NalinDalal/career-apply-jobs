@@ -4,10 +4,11 @@
  * Filters jobs by score threshold and sorts by overall fit.
  */
 
-import type { Job, RankOptions, RankResult } from "./types";
+import type { Constraints, Job, RankOptions, RankResult } from "./types";
 import { scoreToVerdict } from "./types";
 import { SCORE_STRONG, SCORE_REVIEW, SCORE_SENIOR_EXCLUDED } from "./constants";
 import { isSeniorRole } from "./seniority";
+import { applyConstraints, isIneligible, loadConstraints } from "./constraints";
 
 // ─── Exclude senior roles ─────────────────────────────────────
 
@@ -51,12 +52,42 @@ function excludeSeniorRoles(jobs: Job[]): void {
     }
 }
 
+/**
+ * Apply declared dealbreakers and eligibility checks.
+ *
+ * Runs after senior exclusion because seniority is itself an eligibility
+ * concern; `isIneligible` treats the two the same way at the digest boundary,
+ * so the reader sees one rule rather than two that happen to agree.
+ *
+ * Safe to re-run: `applyConstraints` preserves the model's score on
+ * `rawOverall`, so tuning a constraint and re-ranking costs no inference.
+ */
+function applyDeclaredConstraints(
+    jobs: Job[],
+    constraints: Constraints,
+): void {
+    for (const job of jobs) {
+        applyConstraints(job, constraints);
+    }
+}
+
 // ─── Main ranking function ────────────────────────────────────
 
-export function rankJobs(jobs: Job[], options: RankOptions = {}): RankResult {
+export function rankJobs(
+    jobs: Job[],
+    options: RankOptions & { constraints?: Constraints } = {},
+): RankResult {
     const { minScore = SCORE_REVIEW, maxJobs = 50 } = options;
+    const constraints = options.constraints;
 
     excludeSeniorRoles(jobs);
+
+    // Constraints are opt-in rather than read from the profile here. Rank is
+    // the only place scores are finalized, so defaulting to the active profile
+    // would make `rankJobs` depend on config state — the same call would
+    // return different scores depending on which profile is active, and no
+    // caller could predict that. `digest` loads and passes them explicitly.
+    if (constraints) applyDeclaredConstraints(jobs, constraints);
 
     const result: RankResult = {
         strongMatches: [],
@@ -100,13 +131,16 @@ export function rankJobs(jobs: Job[], options: RankOptions = {}): RankResult {
 /**
  * Select the jobs that reach the email.
  *
- * Senior-level postings are dropped here as well, so exclusion holds even if
- * `score_threshold` is configured low enough for their forced score to pass.
+ * Ineligible postings — senior-level, matching a declared dealbreaker, or
+ * failing an eligibility dimension — are dropped here as well, so exclusion
+ * holds even if `score_threshold` is configured low enough for a forced score
+ * to pass. This is the same belt-and-braces guarantee the senior exclusion
+ * already relied on, widened to every hard constraint.
  */
 export function filterForDigest(
     ranked: RankResult,
     maxJobs: number = 10,
 ): Job[] {
     const scored = [...ranked.strongMatches, ...ranked.worthReviewing];
-    return scored.filter((j) => !j.evaluation?.seniorMismatch).slice(0, maxJobs);
+    return scored.filter((j) => !isIneligible(j.evaluation)).slice(0, maxJobs);
 }

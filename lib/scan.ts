@@ -11,6 +11,7 @@ import type {
     ScanOptions,
     ScanResult,
     ScanSource,
+    ScanSourceResult,
     SearchConfigInput,
 } from "./types";
 import { createJobId } from "./types";
@@ -58,7 +59,7 @@ function isValidJob(j: Job): boolean {
 
 // ─── Fetch helper ─────────────────────────────────────────────
 
-async function fetchWithTimeout(
+export async function fetchWithTimeout(
     url: string,
     opts: RequestInit = {},
     ms: number = FETCH_TIMEOUT_MS,
@@ -263,6 +264,157 @@ async function scanFreehire(query: string, location: string): Promise<Job[]> {
 
 // ─── Greenhouse / Lever / Ashby scanners ──────────────────────
 
+/**
+ * Pure parsers — no network. Each takes raw API/HTML payloads and returns
+ * `Job[]` so `tests/sources.test.ts` can pin them with fixtures. Job board
+ * HTML changes far more often than core code; when a parser breaks, the
+ * fixture test names the source.
+ */
+
+export function parseGreenhouseJobs(
+    boardName: string,
+    items: Array<Record<string, unknown>>,
+    fallbackLocation: string,
+): Job[] {
+    const jobs: Job[] = [];
+    for (const item of items) {
+        const job: Job = {
+            id: "",
+            title: String(item.title || ""),
+            company: boardName,
+            location: normalizeLocation(
+                String(
+                    (item.location as Record<string, unknown>)?.name ||
+                        fallbackLocation,
+                ),
+            ),
+            url: String(item.absolute_url || ""),
+            description: String(item.content || ""),
+            snippet: String(item.content || "").substring(0, SNIPPET_MAX_LENGTH),
+            postedAt: safePostedAt(item.updated_at),
+            source: "greenhouse",
+            remote: Boolean(item.remote),
+            tags: [],
+        };
+        job.id = createJobId(job);
+        jobs.push(job);
+    }
+    return jobs;
+}
+
+export function parseLeverJobs(
+    boardName: string,
+    items: Array<Record<string, unknown>>,
+    fallbackLocation: string,
+): Job[] {
+    const jobs: Job[] = [];
+    for (const item of items) {
+        const job: Job = {
+            id: "",
+            title: String(item.text || ""),
+            company: boardName,
+            location: normalizeLocation(
+                String(
+                    (item.categories as Record<string, unknown>)?.location ||
+                        fallbackLocation,
+                ),
+            ),
+            url: String(item.hostedUrl || ""),
+            description: String(item.descriptionPlain || ""),
+            snippet: String(item.descriptionPlain || "").substring(
+                0,
+                SNIPPET_MAX_LENGTH,
+            ),
+            postedAt: safePostedAt(item.createdAt),
+            source: "lever",
+            remote: String(
+                (item.categories as Record<string, unknown>)?.location || "",
+            )
+                .toLowerCase()
+                .includes("remote"),
+            tags: [],
+        };
+        job.id = createJobId(job);
+        jobs.push(job);
+    }
+    return jobs;
+}
+
+export function parseAshbyJobs(
+    boardName: string,
+    items: Array<Record<string, unknown>>,
+    fallbackLocation: string,
+): Job[] {
+    const jobs: Job[] = [];
+    for (const item of items) {
+        const job: Job = {
+            id: "",
+            title: String(item.title || ""),
+            company: boardName,
+            location: normalizeLocation(String(item.location || fallbackLocation)),
+            url: String(item.jobUrl || ""),
+            description: String(item.descriptionHtml || ""),
+            snippet: String(item.descriptionHtml || "").substring(
+                0,
+                SNIPPET_MAX_LENGTH,
+            ),
+            postedAt: safePostedAt(item.publishedAt),
+            source: "ashby",
+            remote: Boolean(item.isRemote),
+            tags: [],
+        };
+        job.id = createJobId(job);
+        jobs.push(job);
+    }
+    return jobs;
+}
+
+export function parseWellfoundHtml(html: string): Job[] {
+    const jobs: Job[] = [];
+    const re =
+        /<a[^>]+href="\/jobs\/([^"]+)"[^>]*>([^<]+)<\/a>[\s\S]*?<span[^>]*>([^<]+?)(?:<!--[^>]*>)?\s*•\s*<\/span>[\s\S]*?<span[^>]*class="text-gray-700"[^>]*>([^<]+)/g;
+    let m: RegExpExecArray | null;
+    let count = 0;
+    while ((m = re.exec(html)) !== null && count < 35) {
+        const slug = m[1]!;
+        const title = m[2]!.trim().replace(/&amp;/g, "&");
+        const company = m[3]!.trim();
+        const metaRaw = m[4]!.trim();
+        if (!title || !company || title === "Create profile") continue;
+        const parts = metaRaw.split("•").map((p) => p.trim());
+        const mode = parts[0] || "";
+        const locPart = parts[1] || mode;
+        const isRemote = /remote/i.test(metaRaw);
+        const location = normalizeLocation(
+            locPart || (isRemote ? "Remote" : mode),
+        );
+        const url = `https://wellfound.com/jobs/${slug}`;
+        const snippet = `${title} at ${company} — ${metaRaw}`.substring(
+            0,
+            SNIPPET_MAX_LENGTH,
+        );
+        const job: Job = {
+            id: "",
+            title,
+            company,
+            location,
+            url,
+            description: snippet,
+            snippet,
+            postedAt: undefined,
+            source: "wellfound",
+            remote: isRemote,
+            tags: [],
+        };
+        job.id = createJobId(job);
+        if (!jobs.some((j) => j.id === job.id)) {
+            jobs.push(job);
+            count++;
+        }
+    }
+    return jobs;
+}
+
 async function scanGreenhouse(query: string, location: string): Promise<Job[]> {
     const jobs: Job[] = [];
     const portalsConfig = loadPortalsConfig();
@@ -278,31 +430,9 @@ async function scanGreenhouse(query: string, location: string): Promise<Job[]> {
             const data = (await res.json()) as {
                 jobs?: Array<Record<string, unknown>>;
             };
-            for (const item of data.jobs || []) {
-                const job: Job = {
-                    id: "",
-                    title: String(item.title || ""),
-                    company: board.name,
-                    location: normalizeLocation(
-                        String(
-                            (item.location as Record<string, unknown>)?.name ||
-                                location,
-                        ),
-                    ),
-                    url: String(item.absolute_url || ""),
-                    description: String(item.content || ""),
-                    snippet: String(item.content || "").substring(
-                        0,
-                        SNIPPET_MAX_LENGTH,
-                    ),
-                    postedAt: safePostedAt(item.updated_at),
-                    source: "greenhouse",
-                    remote: Boolean(item.remote),
-                    tags: [],
-                };
-                job.id = createJobId(job);
-                jobs.push(job);
-            }
+            jobs.push(
+                ...parseGreenhouseJobs(board.name, data.jobs || [], location),
+            );
         } catch (e) {
             console.warn(`Greenhouse ${board.name} scan failed: ${e}`);
         }
@@ -323,36 +453,7 @@ async function scanLever(query: string, location: string): Promise<Job[]> {
             if (!res.ok) continue;
 
             const data = (await res.json()) as Array<Record<string, unknown>>;
-            for (const item of data) {
-                const job: Job = {
-                    id: "",
-                    title: String(item.text || ""),
-                    company: board.name,
-                    location: normalizeLocation(
-                        String(
-                            (item.categories as Record<string, unknown>)
-                                ?.location || location,
-                        ),
-                    ),
-                    url: String(item.hostedUrl || ""),
-                    description: String(item.descriptionPlain || ""),
-                    snippet: String(item.descriptionPlain || "").substring(
-                        0,
-                        SNIPPET_MAX_LENGTH,
-                    ),
-                    postedAt: safePostedAt(item.createdAt),
-                    source: "lever",
-                    remote: String(
-                        (item.categories as Record<string, unknown>)
-                            ?.location || "",
-                    )
-                        .toLowerCase()
-                        .includes("remote"),
-                    tags: [],
-                };
-                job.id = createJobId(job);
-                jobs.push(job);
-            }
+            jobs.push(...parseLeverJobs(board.name, data, location));
         } catch (e) {
             console.warn(`Lever ${board.name} scan failed: ${e}`);
         }
@@ -364,7 +465,6 @@ async function scanWellfound(
     _query: string,
     _location: string,
 ): Promise<Job[]> {
-    const jobs: Job[] = [];
     // Wellfound startup jobs — SSR HTML at /jobs embeds listings; no API key needed.
     // Fetch the main jobs feed (remote role pages are JS-heavy, /jobs is static).
     const pageUrl = "https://wellfound.com/jobs";
@@ -376,54 +476,13 @@ async function scanWellfound(
                 Accept: "text/html,application/xhtml+xml",
             },
         });
-        if (!res.ok) return jobs;
+        if (!res.ok) return [];
         const html = await res.text();
-        const re =
-            /<a[^>]+href="\/jobs\/([^"]+)"[^>]*>([^<]+)<\/a>[\s\S]*?<span[^>]*>([^<]+?)(?:<!--[^>]*>)?\s*•\s*<\/span>[\s\S]*?<span[^>]*class="text-gray-700"[^>]*>([^<]+)/g;
-        let m: RegExpExecArray | null;
-        let count = 0;
-        while ((m = re.exec(html)) !== null && count < 35) {
-            const slug = m[1]!;
-            let title = m[2]!.trim().replace(/&amp;/g, "&");
-            const company = m[3]!.trim();
-            const metaRaw = m[4]!.trim(); // e.g. "In office • New York City • $80k – $120k • today" or "Remote only • United States • $70k"
-            if (!title || !company || title === "Create profile") continue;
-            const parts = metaRaw.split("•").map((p) => p.trim());
-            // parts[0] is work mode (Remote / In office), parts[1] is location if present
-            const mode = parts[0] || "";
-            const locPart = parts[1] || mode;
-            const isRemote = /remote/i.test(metaRaw);
-            const location = normalizeLocation(
-                locPart || (isRemote ? "Remote" : mode),
-            );
-            const url = `https://wellfound.com/jobs/${slug}`;
-            const snippet = `${title} at ${company} — ${metaRaw}`.substring(
-                0,
-                SNIPPET_MAX_LENGTH,
-            );
-            const job: Job = {
-                id: "",
-                title,
-                company,
-                location,
-                url,
-                description: snippet,
-                snippet,
-                postedAt: undefined,
-                source: "wellfound",
-                remote: isRemote,
-                tags: [],
-            };
-            job.id = createJobId(job);
-            if (!jobs.some((j) => j.id === job.id)) {
-                jobs.push(job);
-                count++;
-            }
-        }
+        return parseWellfoundHtml(html);
     } catch (e) {
         console.warn(`Wellfound scan failed: ${e}`);
     }
-    return jobs;
+    return [];
 }
 
 async function scanAshby(query: string, location: string): Promise<Job[]> {
@@ -446,28 +505,7 @@ async function scanAshby(query: string, location: string): Promise<Job[]> {
             const data = (await res.json()) as {
                 jobs?: Array<Record<string, unknown>>;
             };
-            for (const item of data.jobs || []) {
-                const job: Job = {
-                    id: "",
-                    title: String(item.title || ""),
-                    company: board.name,
-                    location: normalizeLocation(
-                        String(item.location || location),
-                    ),
-                    url: String(item.jobUrl || ""),
-                    description: String(item.descriptionHtml || ""),
-                    snippet: String(item.descriptionHtml || "").substring(
-                        0,
-                        SNIPPET_MAX_LENGTH,
-                    ),
-                    postedAt: safePostedAt(item.publishedAt),
-                    source: "ashby",
-                    remote: Boolean(item.isRemote),
-                    tags: [],
-                };
-                job.id = createJobId(job);
-                jobs.push(job);
-            }
+            jobs.push(...parseAshbyJobs(board.name, data.jobs || [], location));
         } catch (e) {
             console.warn(`Ashby ${board.name} scan failed: ${e}`);
         }
@@ -651,17 +689,33 @@ export async function scanJobs(options: ScanOptions = {}): Promise<ScanResult> {
 
     const results = await Promise.allSettled(sources.map((s) => s.run()));
 
-    for (let i = 0; i < results.length; i++) {
-        const r = results[i];
+    // Typed per-source outcomes: "zero jobs" and "scanner failed" must never
+    // collapse into each other. The digest reports the failures as warnings.
+    const sourceResults: ScanSourceResult[] = results.map((r, i) => {
         const sourceName = sources[i]!.source;
+        if (r.status === "fulfilled") {
+            return { ok: true as const, source: sourceName, jobs: r.value };
+        }
+        const reason = r.reason instanceof Error ? r.reason.message : String(r.reason);
+        return { ok: false as const, source: sourceName, error: reason };
+    });
 
-        if (r && r.status === "fulfilled") {
-            result.jobs.push(...r.value);
-            result.sources.push(sourceName);
-        } else if (r && r.status === "rejected") {
-            result.errors.push(`${sourceName}: ${r.reason}`);
+    for (const sr of sourceResults) {
+        if (sr.ok) {
+            result.jobs.push(...sr.jobs);
+            result.sources.push(sr.source);
+        } else {
+            result.errors.push(`${sr.source}: ${sr.error}`);
+            console.warn(`Scan source failed [${sr.source}]: ${sr.error}`);
         }
     }
+
+    if (sourceResults.length > 0 && result.sources.length === 0) {
+        console.warn(
+            `All ${sourceResults.length} scan sources failed — digest will report warnings, not "no jobs today".`,
+        );
+    }
+    result.sourceResults = sourceResults;
 
     // contract validation — drop malformed API rows
     const preValidate = result.jobs.length;

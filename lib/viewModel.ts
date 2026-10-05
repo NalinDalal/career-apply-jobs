@@ -12,7 +12,7 @@ import type {
     MatchScore,
     AcceleratorResearchSection,
 } from "./types";
-import { scoreToVerdict, topLabel } from "./types";
+import { scoreToVerdict, topLabel, worstEligibilityState } from "./types";
 import { isSeniorRole } from "./seniority";
 import {
     loadActiveProfile,
@@ -444,6 +444,17 @@ function buildMatch(
         isRemote: job.location?.toLowerCase().includes("remote") || false,
         compensation: extractCompRange(job.snippet || ""),
         score,
+        eligibility: (() => {
+            const report = evaluation?.eligibility;
+            if (!report) return null;
+            const state = worstEligibilityState(report);
+            return {
+                state,
+                lines: report.checks.map(
+                    (c) => `${c.dimension} · ${c.state} — ${c.detail}`,
+                ),
+            };
+        })(),
         verdict: evaluation?.overall
             ? scoreToVerdict(evaluation.overall)
             : "Unscored",

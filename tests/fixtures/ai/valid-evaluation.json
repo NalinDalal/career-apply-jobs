@@ -1,0 +1,13 @@
+{
+  "overall": 4.2,
+  "roleFit": 4,
+  "locationFit": 4,
+  "growth": 4,
+  "compFit": 3,
+  "cultureFit": 4,
+  "entryLevelFit": 4,
+  "recommendation": "Strong apply",
+  "whyMatch": ["TypeScript and React cover their frontend stack", "Remote matches preference"],
+  "matchedSkills": ["TypeScript", "React"],
+  "redFlags": []
+}

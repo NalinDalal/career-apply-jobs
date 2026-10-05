@@ -8,6 +8,7 @@ import { loadEnv, hasCloudflareKeys } from "./config";
 import type { Env } from "./types";
 import { SCORE_STRONG, SCORE_REVIEW, CV_TRUNCATE } from "./constants";
 import type { AIEvaluationPrompt, AIEvaluationResult, Verdict } from "./types";
+import { z } from "zod";
 
 // ─── Cloudflare AI ────────────────────────────────────────────
 
@@ -67,7 +68,96 @@ export async function callCloudflareAI(
     return data.result.response;
 }
 
+// ─── Ollama AI ────────────────────────────────────────────────
+
+export function hasOllamaConfig(env: Partial<Env>): boolean {
+    return Boolean(env.ollamaUrl && env.ollamaModel);
+}
+
+export async function callOllama(
+    prompt: string,
+    env?: Env,
+): Promise<string> {
+    const config = env || loadEnv();
+
+    if (!hasOllamaConfig(config)) {
+        throw new Error("No Ollama config found");
+    }
+
+    const baseUrl = (config.ollamaUrl || "http://localhost:11434").replace(/\/$/, "");
+    const model = config.ollamaModel || "llama3";
+
+    const res = await fetch(`${baseUrl}/api/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            model,
+            stream: false,
+            messages: [
+                {
+                    role: "system",
+                    content:
+                        "You are a job evaluation AI. Return ONLY valid JSON, no markdown, no explanation.",
+                },
+                { role: "user", content: prompt },
+            ],
+        }),
+    });
+
+    if (!res.ok) {
+        const body = await res.text();
+        throw new Error(`Ollama ${res.status}: ${body.substring(0, 300)}`);
+    }
+
+    const data = (await res.json()) as { message?: { content?: string } };
+    const content = data?.message?.content;
+    if (!content) throw new Error("Ollama returned empty response");
+
+    return content;
+}
+
 // ─── Evaluation ───────────────────────────────────────────────
+
+/**
+ * AI response contract.
+ *
+ * The model is an unreliable external dependency: it returns malformed JSON,
+ * omits fields, hallucinates extra fields, and emits out-of-range scores.
+ * Every reply goes through `response → schema validation → normalization →
+ * domain object`, returning `null` on any contract violation so the batch
+ * can continue with the remaining jobs.
+ *
+ * Score bounds are enforced here (0–5 inclusive). A reply with `overall: 9`
+ * is rejected, not clamped — clamping would silently convert a broken reply
+ * into a strong match.
+ */
+const ScoreField = z.number().min(0).max(5);
+
+const EvaluationResponseSchema = z
+    .object({
+        overall: ScoreField,
+        roleFit: ScoreField,
+        locationFit: ScoreField,
+        growth: ScoreField,
+        compFit: ScoreField,
+        cultureFit: ScoreField,
+        entryLevelFit: ScoreField.optional(),
+        recommendation: z.string().optional(),
+        whyMatch: z.unknown().optional(),
+        matchedSkills: z.unknown().optional(),
+        redFlags: z.unknown().optional(),
+    })
+    .passthrough();
+
+export type RawEvaluationResponse = z.infer<typeof EvaluationResponseSchema>;
+
+/** Validate a parsed JSON value against the AI contract. Null on violation. */
+export function validateEvaluationResponse(
+    value: unknown,
+): RawEvaluationResponse | null {
+    const parsed = EvaluationResponseSchema.safeParse(value);
+    return parsed.success ? parsed.data : null;
+}
 
 /** Caps mirroring the prompt contract, so a verbose reply cannot bloat the email. */
 const MAX_WHY_MATCH = 3;
@@ -104,8 +194,9 @@ Company: ${prompt.job.company}
 Location: ${prompt.job.location}
 Description: ${prompt.job.description.substring(0, CV_TRUNCATE)}
 
-IMPORTANT: This candidate is Junior/Entry-level (0-2 years). Jobs requiring 5+ years of experience are a poor fit.
+${prompt.experienceNote}
 
+${prompt.constraintNote ?? ""}
 Return JSON with these fields:
 {
   "overall": <0-5>,
@@ -150,31 +241,22 @@ export function parseEvaluationResponse(
         const jsonMatch = response.match(/\{[\s\S]*\}/);
         if (!jsonMatch) return null;
 
-        const parsed = JSON.parse(jsonMatch[0]);
-
-        if (
-            typeof parsed.overall !== "number" ||
-            typeof parsed.roleFit !== "number" ||
-            typeof parsed.locationFit !== "number" ||
-            typeof parsed.growth !== "number" ||
-            typeof parsed.compFit !== "number" ||
-            typeof parsed.cultureFit !== "number"
-        ) {
-            return null;
-        }
+        const parsed: unknown = JSON.parse(jsonMatch[0]);
+        const validated = validateEvaluationResponse(parsed);
+        if (!validated) return null;
 
         return {
-            overall: parsed.overall,
-            roleFit: parsed.roleFit,
-            locationFit: parsed.locationFit,
-            growth: parsed.growth,
-            compFit: parsed.compFit,
-            cultureFit: parsed.cultureFit,
-            entryLevelFit: parsed.entryLevelFit,
-            recommendation: parsed.recommendation || "",
-            whyMatch: stringList(parsed.whyMatch, MAX_WHY_MATCH),
-            matchedSkills: stringList(parsed.matchedSkills, MAX_MATCHED_SKILLS),
-            redFlags: stringList(parsed.redFlags, MAX_RED_FLAGS),
+            overall: validated.overall,
+            roleFit: validated.roleFit,
+            locationFit: validated.locationFit,
+            growth: validated.growth,
+            compFit: validated.compFit,
+            cultureFit: validated.cultureFit,
+            entryLevelFit: validated.entryLevelFit,
+            recommendation: validated.recommendation || "",
+            whyMatch: stringList(validated.whyMatch, MAX_WHY_MATCH),
+            matchedSkills: stringList(validated.matchedSkills, MAX_MATCHED_SKILLS),
+            redFlags: stringList(validated.redFlags, MAX_RED_FLAGS),
         };
     } catch {
         return null;

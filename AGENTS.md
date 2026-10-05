@@ -61,6 +61,140 @@ User request
 3. If they want to apply, tailor the CV
 4. Add to tracker
 
+## Contribution Contract
+
+Full workflow lives in `CONTRIBUTING.md`. The short version:
+
+```text
+Issue → Understand → Plan → Small change → Unit tests → Typecheck
+  → Match style → Integration test → Review (`cr --agent --type uncommitted`) → PR
+```
+
+One focused change per PR. Never mix refactors with behavior changes.
+Always add tests for changed behavior before opening a PR.
+
+## Pipeline Contracts (enforced types, not just instructions)
+
+```text
+scan.ts       → Job[]
+evaluate.ts     Job[] → JobEvaluation[]   (AI fit only, never eligibility)
+rank.ts         Job + Evaluation → RankedJob[]  (deterministic rules live here)
+viewModel.ts    RankedJob[] → DigestViewModel
+renderer.ts     DigestViewModel → HTML    (never raw Job objects)
+```
+
+`renderer.ts` must never import `Job`, `JobEvaluation`, or `RankedJob`.
+`evaluate.ts` must never decide seniority, blacklist, or eligibility —
+those are deterministic and live in `seniority.ts` / `constraints.ts` / `rank.ts`.
+If you change providers (Llama → Gemini → Claude), hard eligibility behavior
+must remain byte-identical.
+
+## Invariants (BAD / GOOD / WHY)
+
+### 1. Digest seen-state mutation
+
+BAD:
+```text
+scan → mark jobs seen → send email
+```
+
+GOOD:
+```text
+scan → render → send email successfully → mark jobs seen
+```
+
+WHY: if delivery fails, the user must not permanently lose those jobs.
+`digest.ts` only writes `digest-seen.json` in daily mode after `result.sent`.
+Preview mode never writes it.
+
+### 2. Seniority is exclusion, not a low score
+
+BAD: `overall = 3.5` for a Senior role (lands exactly on the review threshold).
+
+GOOD: cap at `SCORE_SENIOR_EXCLUDED` (1.0) + `seniorMismatch: true` +
+`filterForDigest` drops it regardless of `score_threshold`.
+
+WHY: senior is out of scope for an entry-level profile, not a weak match.
+
+### 3. Silence is not failure
+
+BAD: posting with no salary band → `fail`.
+
+GOOD: no salary stated → `unknown` + small capped penalty, shown as "unconfirmed".
+
+WHY: entry-level postings rarely publish bands; treating absence as failure
+empties the digest of exactly the eligible roles. Never add an `unknown`
+penalty for a posting doing nothing wrong.
+
+### 4. Dealbreakers are literal substrings, not regexes
+
+BAD: `new RegExp("5+ years")` — the `+` becomes a quantifier, matches "15 years".
+
+GOOD: `haystack.includes("5+ years")` — see `findDealbreaker`.
+
+WHY: dealbreakers are strings the candidate typed.
+
+### 5. Constraint enforcement is idempotent and re-derivable
+
+BAD: mutate `overall` in place with no record of the model score.
+
+GOOD: preserve `rawOverall` on first pass; every re-run derives from
+`(rawOverall, posting, constraints)`.
+
+WHY: tuning a constraint must cost zero inference and never compound.
+
+### 6. AI is an unreliable external dependency
+
+BAD: `JSON.parse(response)` → trust → rank.
+
+GOOD: `response → schema validation → normalization → domain object`,
+with `null` on any contract violation and the batch continuing.
+
+WHY: the model returns malformed JSON, omits fields, hallucinates,
+timeouts, and rate-limits. See `lib/ai.ts` + `tests/fixtures/ai/`.
+
+### 7. Heuristic scores can never be strong
+
+BAD: keyword overlap yields 4.2.
+
+GOOD: heuristic capped at `HEURISTIC_MAX_SCORE < SCORE_STRONG`.
+
+WHY: the heuristic is a prescreen for allocating the AI budget, not a verdict.
+
+### 8. Failures are typed, never swallowed
+
+BAD:
+```ts
+try { ... } catch { return []; }   // "scanner broken" → "no jobs today"
+```
+
+GOOD:
+```ts
+type ScanSourceResult =
+  | { ok: true; source: string; jobs: Job[] }
+  | { ok: false; source: string; error: string };
+```
+
+WHY: the digest must distinguish "zero jobs" from "scanner failed" and
+report per-source warnings. See `lib/diagnostics.ts`.
+
+## Product Policies
+
+Named in `lib/policy.ts`, values in `lib/constants.ts`. Don't tune silently —
+changing a number requires updating its test.
+
+## Dependency Discipline
+
+Before adding a package:
+
+1. Do we already have this functionality?
+2. Can Bun/Node solve it?
+3. Is the dependency maintained?
+4. Does it materially reduce complexity?
+5. Is it worth the new attack/maintenance surface?
+
+JobOps stays small.
+
 ## Code Review
 
 When making code changes, follow the three-level review system:
@@ -127,9 +261,46 @@ Flag:
 |------|---------|
 | `index.ts` | CLI entry point (Bun runtime) |
 | `config/profile.yml` | Your skills, preferences, target roles |
+| `config/profiles/*.yaml` | Preset profiles; `active.json` selects one |
 | `config/cv.md` | Your base CV (markdown) |
 | `config/portals.yml` | Job board configuration, blacklists, search queries |
 | `config/search.yml` | Thresholds, AI budget, digest limits, portal toggles |
+
+### Profile Schema
+
+Each profile (`config/profiles/*.yaml`, or `config/profile.yml` as fallback) declares two separate things:
+
+- `preferences` — soft. Negotiable, no effect on eligibility.
+- `constraints` — hard. Applied **after** the AI scores fit, in `lib/constraints.ts`.
+
+```yaml
+constraints:
+  salary_min: 1000000
+  salary_currency: INR
+  dealbreakers: [unpaid, internship, "5+ years", relocation required]
+  max_experience_years: 5
+  markets:
+    India: { authorized: true }
+    Remote: { authorized: true }
+    Europe: { authorized: false }
+```
+
+Every eligibility dimension is three-state:
+
+| State | Meaning | Effect |
+|-------|---------|--------|
+| `pass` | Posting satisfies the constraint | none |
+| `unknown` | **Posting says nothing** | small capped penalty, shown as "unconfirmed" |
+| `fail` | Posting contradicts the constraint | score capped at 1.0, blocked from digest |
+
+`unknown` is not a softer `fail`. Entry-level postings rarely publish a salary band or an authorization requirement, so silence is the normal case. Treating it as failure empties the digest of exactly the roles the candidate is eligible for.
+
+Rules when changing this code:
+
+- Never treat absence of data as a failure
+- Never add an `unknown` penalty for a posting doing nothing wrong (e.g. no stated experience requirement on a junior ad)
+- Dealbreakers match as **literal substrings**, not regexes — `5+ years` contains `+`
+- Constraint enforcement must stay idempotent and re-derivable from `rawOverall`, so tuning a constraint costs no inference
 | `data/applications.md` | Application tracker |
 | `output/` | Generated tailored CVs and cover letters |
 | `reports/` | Evaluation reports and HTML dashboard |
@@ -141,8 +312,9 @@ Flag:
 | `lib/digest.ts` | Daily digest orchestration (scan → dedup → evaluate → rank → email) |
 | `lib/scan.ts` | Multi-portal job scanner, source wiring (`buildScanSources`) |
 | `lib/evaluate.ts` | Job evaluator (5-dimension scoring via Cloudflare AI) + batch pool |
-| `lib/rank.ts` | Ranking, senior-role exclusion, digest filtering |
+| `lib/rank.ts` | Ranking, senior-role exclusion, constraint enforcement, digest filtering |
 | `lib/seniority.ts` | Senior-level role detection (single source of truth) |
+| `lib/constraints.ts` | Dealbreakers + eligibility (pass/unknown/fail per dimension) |
 | `lib/ai.ts` | Cloudflare AI client, prompts, response validation |
 | `lib/viewModel.ts` | Digest view model |
 | `lib/renderer.ts` | Daily briefing email, HTML + plaintext |

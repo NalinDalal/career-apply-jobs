@@ -59,6 +59,32 @@ function scoreBadge(v: number): string {
     return `<span style="display:inline-block;background:${bg};border-radius:999px;padding:3px 8px;font-family:${F};font-size:11px;font-weight:700;color:${color};letter-spacing:0.01em;">${v.toFixed(1)} / 5</span>`;
 }
 
+/**
+ * Eligibility line: can the candidate take this role, distinct from fit.
+ *
+ * Only shown when the profile declares constraints and something is unresolved
+ * or failing. A posting that passes every check says nothing useful, so it gets
+ * no line rather than a row of green ticks.
+ */
+function eligibilityLine(
+    m: DigestViewModel["heroJob"],
+): string {
+    const e = m?.eligibility;
+    if (!e || e.state === "pass") return "";
+    const color = e.state === "fail" ? S.danger : S.faint;
+    const text =
+        e.state === "fail"
+            ? `Not eligible · ${e.lines
+                  .filter((l) => l.includes("fail"))
+                  .map((l) => l.split(" — ")[0])
+                  .join(", ")}`
+            : `Unconfirmed · ${e.lines
+                  .filter((l) => l.includes("unknown"))
+                  .map((l) => l.split(" — ")[1])
+                  .join(" · ")}`;
+    return `<p style="margin:6px 0 0;font-family:${F};font-size:11px;color:${color};line-height:1.5;">${escapeHtml(text)}</p>`;
+}
+
 function verdictText(v: string, score: number): string {
     const color =
         score >= SCORE_STRONG
@@ -107,14 +133,14 @@ function stats(vm: DigestViewModel): string {
 
     const width = (100 / columns.length).toFixed(4).replace(/\.?0+$/, "");
     const cells = columns
-        .map((c) => `<td style="width:${width}%;text-align:center;padding:6px 4px;">
-            <p style="margin:0;font-family:${F};font-size:22px;font-weight:700;color:${c.color};line-height:1;letter-spacing:-0.02em;">${c.value}</p>
+        .map((c) => `<td style="width:${width}%;text-align:center;padding:8px 4px;vertical-align:top;">
+            <p style="margin:0;font-family:${F};font-size:24px;font-weight:700;color:${c.color};line-height:1;letter-spacing:-0.02em;">${c.value}</p>
             <p style="margin:6px 0 0;font-family:${F};font-size:10px;font-weight:600;letter-spacing:0.1em;text-transform:uppercase;color:${S.faint};">${c.label}</p>
           </td>`)
         .join(`<td style="width:1px;background:${S.line};font-size:0;line-height:0;padding:0;">&nbsp;</td>`);
 
     return `
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 28px;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="stats" style="margin:0 0 28px;">
     <tr><td style="padding:0;">
       ${hairline()}
       <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:14px 0;">
@@ -136,6 +162,7 @@ function featured(m: DigestViewModel["heroJob"], vm: DigestViewModel): string {
         : "";
     const posted = m.posted !== "Unknown" ? ` · ${escapeHtml(m.posted)}` : "";
     const comp = m.compensation ? ` · ${escapeHtml(m.compensation)}` : "";
+    const eligible = eligibilityLine(m);
     // No second reasoning block here. "Why JobOps picked this" used to restate
     // the whyMatch line and the skill tags directly above it, and its
     // "missing requirements" were simply the complement of the matched-skill
@@ -145,22 +172,23 @@ function featured(m: DigestViewModel["heroJob"], vm: DigestViewModel): string {
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 28px;">
     <tr><td>
       ${sectionTitle("Today's best match")}
-      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:${S.card};border:1px solid ${S.line};border-radius:${S.r};overflow:hidden;">
-        <tr><td style="padding:22px 22px 20px;">
-          <p style="margin:0 0 12px;">${scoreBadge(m.score.overall)} <span style="margin-left:10px;">${verdictText(m.verdict, m.score.overall)}</span></p>
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="hero" style="background:${S.card};border:1px solid ${S.line};border-radius:${S.r};overflow:hidden;">
+        <tr><td style="padding:24px 20px 20px;">
+          <p style="margin:0 0 14px;">${scoreBadge(m.score.overall)} <span style="margin-left:10px;">${verdictText(m.verdict, m.score.overall)}</span></p>
           <p style="margin:0;font-family:${F};font-size:20px;font-weight:700;color:${S.ink};line-height:1.25;letter-spacing:-0.02em;">${escapeHtml(m.title)}</p>
           <p style="margin:4px 0 0;font-family:${F};font-size:14px;font-weight:500;color:${S.body};">${escapeHtml(m.company)}</p>
           <p style="margin:8px 0 0;font-family:${F};font-size:11px;color:${S.faint};">${escapeHtml(m.location)}${posted}${comp}</p>
           ${tags ? `<div style="margin:14px 0 0;">${tags}</div>` : ""}
+          ${eligible}
           ${why}
           ${warn}
           ${m.snippet ? `<p style="margin:14px 0 0;font-family:${F};font-size:12.5px;color:${S.body};line-height:1.65;max-width:65ch;">${escapeHtml(m.snippet)}</p>` : ""}
           ${whySection}
-          <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:18px 0 0;">
+          <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:20px 0 0;">
             <tr>
               <td>
                 <!--[if mso]><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td bgcolor="${S.accent}" style="border-radius:8px;padding:10px 16px;"><![endif]-->
-                <a href="${escapeHtml(m.url)}" style="display:inline-block;font-family:${F};font-size:12px;font-weight:600;color:#ffffff;background:${S.accent};padding:10px 16px;border-radius:8px;text-decoration:none;mso-padding-alt:10px 16px;">Apply to ${escapeHtml(m.company)} →</a>
+                <a href="${escapeHtml(m.url)}" style="display:inline-block;font-family:${F};font-size:13px;font-weight:600;color:#ffffff;background:${S.accent};padding:11px 18px;border-radius:8px;text-decoration:none;mso-padding-alt:11px 18px;">Apply to ${escapeHtml(m.company)} →</a>
                 <!--[if mso]></td></tr></table><![endif]-->
               </td>
             </tr>
@@ -182,13 +210,18 @@ function moreMatches(matches: DigestViewModel["moreJobs"]): string {
             const comp = m.compensation
                 ? ` · ${escapeHtml(m.compensation)}`
                 : "";
+            // Compact rows show a one-word signal only. The detail belongs to
+            // the hero card; repeating it ten times would bury the titles.
+            const elig = m.eligibility && m.eligibility.state !== "pass"
+                ? `<p style="margin:4px 0 0;font-family:${F};font-size:10.5px;color:${m.eligibility.state === "fail" ? S.danger : S.faint};">${m.eligibility.state === "fail" ? "Not eligible" : "Eligibility unconfirmed"}</p>`
+                : "";
             return `
       <tr>
         <td style="padding:14px 0;border-top:1px solid ${S.subLine};vertical-align:top;">
           <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
             <tr>
               <td style="vertical-align:top;width:42px;padding-right:12px;">
-                <p style="margin:0;font-family:${F};font-size:13px;font-weight:700;color:${S.ink};letter-spacing:-0.01em;">${m.score.overall.toFixed(1)}</p>
+                <p style="margin:0;font-family:${F};font-size:14px;font-weight:700;color:${S.ink};letter-spacing:-0.01em;">${m.score.overall.toFixed(1)}</p>
                 <p style="margin:1px 0 0;font-family:${F};font-size:9px;color:${S.faint};">/ 5</p>
               </td>
               <td style="vertical-align:top;">
@@ -196,6 +229,7 @@ function moreMatches(matches: DigestViewModel["moreJobs"]): string {
                 <p style="margin:3px 0 0;font-family:${F};font-size:12px;color:${S.muted};">${escapeHtml(m.company)}</p>
                 <p style="margin:6px 0 0;font-family:${F};font-size:10.5px;color:${S.faint};">${escapeHtml(m.location)} · ${escapeHtml(m.posted)}${comp}</p>
                 ${tags ? `<div style="margin:8px 0 0;">${tags}</div>` : ""}
+                ${elig}
                 ${flag}
               </td>
               <td style="vertical-align:top;text-align:right;white-space:nowrap;padding-left:12px;">
@@ -212,7 +246,7 @@ function moreMatches(matches: DigestViewModel["moreJobs"]): string {
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 28px;">
     <tr><td>
       ${sectionTitle(`More worth your time · ${matches.length}`)}
-      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="more">
         ${rows}
       </table>
     </td></tr>
@@ -393,12 +427,18 @@ export function renderEmail(vm: DigestViewModel): string {
     }
     @media only screen and (max-width: 600px) {
       .pad { padding-left:16px !important; padding-right:16px !important; }
+      .stats td { display:block !important; width:auto !important; text-align:left !important; padding:10px 0 !important; }
+      .stats td[style*="width:1px"] { display:none !important; }
+      .hero td { padding:18px 16px !important; }
+      .more td { padding:12px 0 !important; }
+      .more a { word-break:break-all !important; }
     }
   </style>
 </head>
 <body style="margin:0;padding:0;background:${S.bg};">
+  <a href="#content" style="display:block;width:0;height:0;overflow:hidden;opacity:0;position:absolute;" aria-hidden="true">Skip to content</a>
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:${S.bg};">
-    <tr><td style="padding:28px 16px;">
+    <tr><td id="content" style="padding:28px 16px;">
       <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;margin:0 auto;">
         <tr><td class="pad" style="padding:0 4px;">
           ${sections}
@@ -433,6 +473,13 @@ export function renderText(vm: DigestViewModel): string {
         L.push(
             `${m.location} · ${m.posted}${m.compensation ? ` · ${m.compensation}` : ""}`,
         );
+        if (m.eligibility && m.eligibility.state !== "pass") {
+            L.push(
+                m.eligibility.state === "fail"
+                    ? "NOT ELIGIBLE"
+                    : "Eligibility unconfirmed (posting does not disclose)",
+            );
+        }
         if (m.matchedSkills.length) L.push(m.matchedSkills.join(" · "));
         if (m.whyMatch.length) L.push(m.whyMatch.join(" · "));
         if (m.redFlags.length) L.push(`Watch: ${m.redFlags.join(" · ")}`);
@@ -450,6 +497,8 @@ export function renderText(vm: DigestViewModel): string {
             L.push(
                 `${m.location} · ${m.posted}${m.compensation ? ` · ${m.compensation}` : ""}`,
             );
+            if (m.eligibility && m.eligibility.state === "fail")
+                L.push("  NOT ELIGIBLE");
             if (m.matchedSkills.length) L.push(m.matchedSkills.join(" · "));
             L.push(m.url);
         }
