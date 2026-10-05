@@ -16,7 +16,11 @@ data/ats-search-*.json
 # Generated outputs — audit trail lives on disk, not in git
 reports/digest-*.md
 reports/*-*.md
+reports/digest-full-*.html
 reports/tracker-dashboard.html
+
+# Per-run audit trail (scan.json, evaluations/, prompts/, responses/)
+runs/
 
 # Tailored CVs / cover letters contain personal data
 output/
